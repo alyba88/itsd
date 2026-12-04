@@ -20,7 +20,8 @@ const VIEWS = [
   { key:'oplog', label:'操作日志', group:'质量度量' },
   { key:'settings', label:'个人设置', group:'系统管理' },
   { key:'users', label:'用户管理', group:'系统管理' },
-  { key:'permissions', label:'权限管理', group:'系统管理' }
+  { key:'permissions', label:'权限管理', group:'系统管理' },
+  { key:'data', label:'数据管理', group:'系统管理' }
 ];
 const ALL_VIEWS = VIEWS.map(v => v.key);
 const DEFAULT_PERMISSIONS = {
@@ -270,4 +271,132 @@ function init() {
   return db;
 }
 
-module.exports = { db, init, hashPassword, verifyPassword, DB_PATH, VIEWS, ALL_VIEWS, DEFAULT_PERMISSIONS, ROLES };
+/* ---------- 数据管理：初始化 / 清零 ----------
+ * 初始化：清空全部表后重建出厂演示数据（用户、权限、工单、知识库、问题、变更、日志）
+ * 清零：仅清空业务数据与上传图片，保留用户账号与权限配置
+ */
+const UPLOAD_DIR = path.join(__dirname, 'data', 'uploads');
+function clearUploads() {
+  let n = 0;
+  try {
+    if (!fs.existsSync(UPLOAD_DIR)) return 0;
+    for (const name of fs.readdirSync(UPLOAD_DIR)) {
+      const p = path.join(UPLOAD_DIR, name);
+      if (fs.statSync(p).isFile()) { fs.unlinkSync(p); n++; }
+    }
+  } catch (e) { console.error('[数据管理] 清理上传图片失败:', e.message); }
+  return n;
+}
+function resetSequences(tables) {
+  for (const t of tables) {
+    try { db.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(t); } catch { /* 无自列表时忽略 */ }
+  }
+}
+function resetToSeed() {
+  const tables = ['ticket_logs','tickets','kb_articles','problems','changes','operation_logs','role_permissions','users'];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const t of tables) db.exec(`DELETE FROM ${t}`);
+    resetSequences(tables);
+    seed();
+    seedOperationLogs();
+    seedPermissions();
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { images: clearUploads() };
+}
+function clearBusinessData() {
+  const tables = ['ticket_logs','tickets','kb_articles','problems','changes','operation_logs'];
+  const counts = {};
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const t of tables) {
+      counts[t] = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+      db.exec(`DELETE FROM ${t}`);
+    }
+    resetSequences(tables);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { counts, images: clearUploads() };
+}
+
+/* ---------- 数据管理：备份 / 导出 / 导入 ---------- */
+const BACKUP_DIR = path.join(path.dirname(DB_PATH), 'backups');
+const BACKUP_TABLES = ['ticket_logs','tickets','kb_articles','problems','changes','operation_logs','role_permissions','users'];
+const IMPORT_TABLES = ['users','role_permissions','tickets','ticket_logs','kb_articles','problems','changes','operation_logs'];
+
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+/* VACUUM INTO 生成一致性快照，包含 WAL 中未落盘的最新数据 */
+function createBackup() {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const filename = `itsd-${stamp()}-${crypto.randomBytes(3).toString('hex')}.db`;
+  const file = path.join(BACKUP_DIR, filename);
+  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+  return { file, filename, size: fs.statSync(file).size, created_at: new Date().toISOString() };
+}
+function listBackups() {
+  try {
+    if (!fs.existsSync(BACKUP_DIR)) return [];
+    return fs.readdirSync(BACKUP_DIR)
+      .filter(n => /^itsd-.*\.db$/.test(n))
+      .map(n => {
+        const st = fs.statSync(path.join(BACKUP_DIR, n));
+        return { filename: n, size: st.size, created_at: st.mtime.toISOString() };
+      })
+      .sort((a, b) => b.filename.localeCompare(a.filename));
+  } catch { return []; }
+}
+/* 从备份文件恢复表数据：不替换正在使用的数据库文件，避免服务中断；图片文件不在数据库内，不做回滚 */
+function importDatabase(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+  if (buf.length < 512 || buf.subarray(0, 16).toString('binary') !== 'SQLite format 3\0')
+    throw new Error('文件不是有效的 SQLite 数据库备份');
+  if (buf.length > 100 * 1024 * 1024) throw new Error('备份文件超过 100 MB 限制');
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const tmp = path.join(BACKUP_DIR, `.import-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.db`);
+  fs.writeFileSync(tmp, buf);
+  let attached = false;
+  try {
+    db.prepare('ATTACH DATABASE ? AS incoming').run(tmp);
+    attached = true;
+    const check = db.prepare('PRAGMA incoming.integrity_check').all();
+    if (!check.length || check[0].integrity_check !== 'ok') throw new Error('备份文件完整性校验失败');
+    const names = db.prepare("SELECT name FROM incoming.sqlite_master WHERE type='table'").all().map(x => x.name);
+    if (!BACKUP_TABLES.every(t => names.includes(t))) throw new Error('备份文件缺少必要的系统数据表，无法导入');
+    const safetyBackup = createBackup();
+    const counts = {};
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const t of BACKUP_TABLES) {
+        const mainCols = db.prepare(`PRAGMA main.table_info(${t})`).all().map(c => c.name);
+        const inCols = db.prepare(`PRAGMA incoming.table_info(${t})`).all().map(c => c.name);
+        const cols = mainCols.filter(c => inCols.includes(c));
+        if (!cols.length) continue;
+        const q = cols.map(c => `"${c.replace(/"/g, '""')}"`).join(',');
+        db.exec(`DELETE FROM main.${t}`);
+        db.exec(`INSERT INTO main.${t} (${q}) SELECT ${q} FROM incoming.${t}`);
+      }
+      if (names.includes('sqlite_sequence')) {
+        db.exec('DELETE FROM main.sqlite_sequence');
+        const seqRows = db.prepare('SELECT name, seq FROM incoming.sqlite_sequence').all();
+        const insSeq = db.prepare('INSERT INTO main.sqlite_sequence (name, seq) VALUES (?,?)');
+        for (const r of seqRows) insSeq.run(r.name, r.seq);
+      }
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    for (const t of IMPORT_TABLES) {
+      try { counts[t] = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch { counts[t] = 0; }
+    }
+    return { safetyBackup, counts };
+  } finally {
+    if (attached) { try { db.exec('DETACH DATABASE incoming'); } catch { /* 忽略 */ } }
+    try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+  }
+}
+
+module.exports = { db, init, hashPassword, verifyPassword, DB_PATH, UPLOAD_DIR, BACKUP_DIR,
+  resetToSeed, clearBusinessData, createBackup, listBackups, importDatabase,
+  VIEWS, ALL_VIEWS, DEFAULT_PERMISSIONS, ROLES };

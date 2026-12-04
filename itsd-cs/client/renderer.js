@@ -97,7 +97,7 @@ const VIEW_TITLES = {
   users:'用户管理', permissions:'权限管理', data:'数据管理', settings:'个人设置'
 };
 
-const state = { session:null, profile:null, tickets:[], logs:[], kb:[], problems:[], changes:[], operationLogs:[], users:[], permissions:null, assignees:[], serviceDeskNames:[], allowedViews:[], view:'dashboard', kpiScope:'personal', kpiAgent:'' };
+const state = { session:null, profile:null, tickets:[], logs:[], kb:[], problems:[], changes:[], operationLogs:[], users:[], permissions:null, assignees:[], serviceDeskNames:[], allowedViews:[], view:'dashboard', kpiScope:'personal', kpiAgent:'', feedbackAgent:'' };
 let pendingTicketImages = [];
 
 /* ---------------- 工具 ---------------- */
@@ -595,7 +595,20 @@ function renderFeedback() {
   const k = computeKPI();
   const rated = state.tickets.filter(t=>t.satisfaction_score!=null);
   const complaints = state.tickets.filter(t=>t.has_complaint);
-  return `<div class="page-head"><div><h2>满意度与投诉</h2><p>满意度须结合评价参与率解读；投诉 24 小时内响应、5 个工作日内闭环</p></div></div>
+  const agentNames = agentFeedbackStats().map(s=>s.name);
+  const me = (state.profile && state.profile.display_name) || '';
+  const canExportAll = canViewGlobalKPI();
+  const canExportSelf = agentNames.includes(me);
+  if (!canExportAll && !canExportSelf) state.feedbackAgent = '';
+  else if (state.feedbackAgent && !agentNames.includes(state.feedbackAgent)) state.feedbackAgent = '';
+  const exportBtn = (canExportAll || canExportSelf)
+    ? `<button class="btn btn-outline btn-sm" data-action="feedback-export" title="导出服务专员个人服务质量数据表（Excel）">↓ 导出服务质量表</button>`
+    : '';
+  const exportCtrls = exportBtn ? `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    ${canExportAll?`<select class="input" id="feedbackAgentSel" style="width:auto;min-width:168px" title="选择要导出的服务专员"><option value="">全部服务专员</option>${agentNames.map(nm=>`<option value="${esc(nm)}" ${state.feedbackAgent===nm?'selected':''}>${esc(nm)}</option>`).join('')}</select>`:''}
+    ${exportBtn}
+  </div>` : '';
+  return `<div class="page-head"><div><h2>满意度与投诉</h2><p>满意度须结合评价参与率解读；投诉 24 小时内响应、5 个工作日内闭环</p></div>${exportCtrls}</div>
   <div class="grid grid-4">
     <div class="stat-card"><div class="stat-label">平均满意度</div><div class="stat-value">${k.csat==null?'—':k.csat.toFixed(2)}</div><div class="stat-sub">目标 ≥ 4.2 / 5</div></div>
     <div class="stat-card"><div class="stat-label">评价参与率</div><div class="stat-value">${fmtPct(k.rate)}</div><div class="stat-sub">目标 ≥ 60%</div></div>
@@ -603,7 +616,7 @@ function renderFeedback() {
     <div class="stat-card"><div class="stat-label">已评价工单</div><div class="stat-value">${rated.length}</div><div class="stat-sub">共 ${state.tickets.length} 张工单</div></div>
   </div>
   ${k.rate!=null && k.rate<0.6?`<div class="notice warn" style="margin-top:16px">评价参与率低于 60%，样本代表性不足，满意度数值需谨慎解读。</div>`:''}
-  <div class="card" style="margin-top:16px"><div class="card-title">服务台专员个人服务质量 <small>按当前处理人归属统计</small></div>
+  <div class="card" style="margin-top:16px"><div class="card-title"><span>服务台专员个人服务质量 <small>按当前处理人归属统计</small></span>${exportBtn}</div>
     <div class="table-wrap"><table><thead><tr><th>服务台专员</th><th>平均满意度</th><th>评价参与率</th><th>有效投诉</th><th>已评价工单</th><th>负责工单</th></tr></thead><tbody>
     ${agentFeedbackStats().map(s=>`<tr>
       <td><strong>${esc(s.name)}</strong></td>
@@ -629,6 +642,71 @@ function renderFeedback() {
       <td><button class="btn btn-ghost btn-sm" data-action="detail" data-id="${t.id}">跟进</button></td></tr>`).join('')
       ||`<tr><td colspan="5" class="empty">暂无有效投诉</td></tr>`}
     </tbody></table></div></div>`;
+}
+
+/* 导出服务专员个人服务质量数据表：管理员可选专员/全部，专员仅可导出本人 */
+async function exportFeedbackQuality() {
+  try {
+    const stats = agentFeedbackStats();
+    const sel = $('#feedbackAgentSel');
+    const me = (state.profile && state.profile.display_name) || '';
+    const chosen = canViewGlobalKPI() ? (sel ? sel.value : state.feedbackAgent) : me;
+    const targets = chosen ? stats.filter(s => s.name === chosen) : stats;
+    if (!targets.length) { toast('暂无可导出的服务质量数据', 'err'); return; }
+    const XLSX = await loadXlsx();
+    const sumHeaders = ['服务专员','负责工单数','已评价工单','平均满意度','评价参与率','有效投诉','投诉率'];
+    const sumRows = targets.map(s => ({
+      '服务专员': s.name,
+      '负责工单数': s.total,
+      '已评价工单': s.rated,
+      '平均满意度': s.avg == null ? '—' : s.avg.toFixed(2),
+      '评价参与率': fmtPct(s.rate),
+      '有效投诉': s.complaints,
+      '投诉率': fmtPct(s.total ? s.complaints / s.total : null)
+    }));
+    const ratingHeaders = ['工单编号','标题','服务类型','级别','状态','请求人','请求部门','处理人','评分','评价时间','创建时间','关闭时间'];
+    const complaintHeaders = ['工单编号','标题','服务类型','级别','状态','请求人','请求部门','处理人','创建时间','关闭时间'];
+    const ratingRows = [], complaintRows = [];
+    targets.forEach(s => {
+      const mine = state.tickets.filter(t => t.assignee === s.name);
+      mine.filter(t => t.satisfaction_score != null).forEach(t => ratingRows.push({
+        '工单编号': t.ticket_no, '标题': t.title, '服务类型': t.service_type, '级别': t.priority,
+        '状态': t.status, '请求人': t.requester_name, '请求部门': t.requester_dept, '处理人': t.assignee,
+        '评分': Number(t.satisfaction_score), '评价时间': fmt(t.evaluated_at),
+        '创建时间': fmt(t.created_at), '关闭时间': fmt(t.closed_at)
+      }));
+      mine.filter(t => t.has_complaint === true || t.has_complaint === 1).forEach(t => complaintRows.push({
+        '工单编号': t.ticket_no, '标题': t.title, '服务类型': t.service_type, '级别': t.priority,
+        '状态': t.status, '请求人': t.requester_name, '请求部门': t.requester_dept, '处理人': t.assignee,
+        '创建时间': fmt(t.created_at), '关闭时间': fmt(t.closed_at)
+      }));
+    });
+    const wb = XLSX.utils.book_new();
+    const addSheet = (rows, headers, name) => {
+      const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+      ws['!cols'] = headers.map(h => ({ wch: Math.max(12, h.length * 2 + 2) }));
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    addSheet(sumRows, sumHeaders, '服务质量汇总');
+    addSheet(ratingRows, ratingHeaders, '评价明细');
+    addSheet(complaintRows, complaintHeaders, '投诉明细');
+    const note = XLSX.utils.aoa_to_sheet([
+      ['服务专员个人服务质量数据导出说明'],
+      ['统计范围', chosen ? `服务专员：${chosen}` : `全部服务专员（${targets.length} 人）`],
+      ['归属口径', '按服务专员作为当前处理人的工单统计，工单改派后归属随之调整'],
+      ['平均满意度', '有评分工单的满意度平均分（1–5 分），无评分显示「—」'],
+      ['评价参与率', '该专员已结束工单（已解决+已关闭）中已评价的比例'],
+      ['有效投诉', '按工单投诉标记统计；投诉率 = 有效投诉 / 负责工单数'],
+      ['目标参考', '平均满意度 ≥ 4.2 分、评价参与率 ≥ 60%、投诉率 ≤ 2%'],
+      ['导出时间', new Date().toLocaleString('zh-CN')]
+    ]);
+    note['!cols'] = [{ wch: 16 }, { wch: 88 }];
+    XLSX.utils.book_append_sheet(wb, note, '统计口径');
+    const d = new Date(), stamp = d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0');
+    const scope = (chosen || '全部专员').replace(/[\\/:*?"<>|]/g, '_');
+    XLSX.writeFile(wb, `服务质量数据_${scope}_${stamp}.xlsx`);
+    toast(`已导出 ${targets.length} 名服务专员的服务质量数据表`, 'ok');
+  } catch (e) { toast(errText(e), 'err'); }
 }
 
 /* ---------------- 页面：KPI 看板 ---------------- */
@@ -800,11 +878,24 @@ function renderPermissions() {
   </div></div>`).join('') || `<div class="card empty">暂无权限配置</div>`}`;
 }
 
-/* ---------------- 页面：数据管理（初始化 / 清零） ---------------- */
+/* ---------------- 页面：数据管理（备份 / 导出 / 导入 / 初始化 / 清零） ---------------- */
 function renderData() {
   const n = (v) => Array.isArray(v) ? v.length : 0;
-  return `<div class="page-head"><div><h2>数据管理</h2><p>管理员维护工具：恢复初始演示数据或清空业务数据，执行需验证登录密码</p></div></div>
-  <div class="notice danger">危险操作：以下操作不可撤销，执行前请务必备份数据库文件（server/data/itsd.db）。仅服务经理可执行，且需输入本人登录密码二次验证。</div>
+  return `<div class="page-head"><div><h2>数据管理</h2><p>管理员维护工具：数据库备份、导出与导入，恢复初始演示数据或清空业务数据，执行需验证登录密码</p></div></div>
+  <div class="notice danger">危险操作：初始化、清零与数据导入会覆盖现有数据，执行前请务必先备份数据库。仅服务经理可执行，且需输入本人登录密码二次验证。</div>
+  <div class="card"><div class="card-title">数据库备份与恢复 <small>SQLite 快照 · 仅服务经理</small></div>
+    <div class="small" style="line-height:1.9;color:#374151">
+      · 备份数据库：在当前服务器生成一致性快照，保存至数据库同目录的 backups/<br>
+      · 导出数据库：生成快照并直接下载到本机（.db 文件）<br>
+      · 导入数据：从本机 .db 备份恢复全部数据表，导入前自动备份当前数据库<br>
+      · 注意：工单图片以独立文件保存，不包含在数据库备份中，导入不会回滚图片
+    </div>
+    <div class="filters" style="margin-top:12px">
+      <button class="btn btn-outline" data-action="data-backup">备份数据库…</button>
+      <button class="btn btn-outline" data-action="data-export">导出数据库…</button>
+      <button class="btn btn-primary" data-action="data-import">导入数据…</button>
+    </div>
+  </div>
   <div class="grid grid-2">
     <div class="card"><div class="card-title">数据初始化 <small>恢复出厂状态</small></div>
       <div class="small" style="line-height:1.9;color:#374151">
@@ -834,33 +925,77 @@ function renderData() {
   </div>`;
 }
 function dataActionModal(mode) {
-  const init = mode === 'initialize';
-  const title = init ? '数据初始化 · 管理员验证' : '数据清零 · 管理员验证';
-  const desc = init
-    ? '将清空全部数据并恢复出厂演示数据（默认账号、示例工单与权限），所有自定义账号和业务数据将丢失。'
-    : '将清空工单、知识库、问题、变更、操作日志及上传图片，保留用户账号与权限配置。';
-  openModal(title, `
-    <div class="notice danger">${esc(desc)}<br>此操作不可撤销，请确保已备份数据库。</div>
+  const cfg = {
+    initialize:{ title:'数据初始化 · 管理员验证', desc:'将清空全部数据并恢复出厂演示数据（默认账号、示例工单与权限），所有自定义账号和业务数据将丢失。', ok:'确认初始化', cls:'btn-primary', danger:true },
+    clear:{ title:'数据清零 · 管理员验证', desc:'将清空工单、知识库、问题、变更、操作日志及上传图片，保留用户账号与权限配置。', ok:'确认清零', cls:'btn-danger', danger:true },
+    backup:{ title:'备份数据库 · 管理员验证', desc:'将当前 SQLite 数据库生成一致性快照并保存到服务器 backups 目录，不会改动现有数据。', ok:'确认备份', cls:'btn-primary', danger:false },
+    export:{ title:'导出数据库 · 管理员验证', desc:'生成数据库一致性快照并直接下载到本机，不会改动服务器上的现有数据。', ok:'确认导出', cls:'btn-primary', danger:false },
+    import:{ title:'导入数据 · 管理员验证', desc:'从本机 .db 备份恢复全部数据表，覆盖当前业务数据；导入前系统会自动备份当前数据库。上传图片不包含在数据库备份中，不会被回滚。', ok:'确认导入', cls:'btn-danger', danger:true }
+  }[mode];
+  if (!cfg) return;
+  openModal(cfg.title, `
+    <div class="notice ${cfg.danger?'danger':'warn'}">${esc(cfg.desc)}<br>此操作需验证当前账号登录密码。</div>
+    ${mode === 'import' ? `<div class="form-grid"><div class="full">
+      <label class="form-label">数据库备份文件 (.db) <span class="req">*</span></label>
+      <input class="input" type="file" id="dataImportFile" accept=".db,application/x-sqlite3">
+      <div class="small muted" style="margin-top:6px">仅支持本系统导出的 SQLite 数据库文件，最大 50 MB。</div>
+    </div></div>` : ''}
     <div class="form-grid"><div class="full">
       <label class="form-label">管理员登录密码 <span class="req">*</span></label>
       <input class="input" type="password" id="dataAdminPwd" autocomplete="current-password" placeholder="请输入当前账号的登录密码">
       <div class="small muted" style="margin-top:6px">当前操作人：${esc(state.profile?.display_name||'')}（${esc(state.profile?.username||'')} · ${esc(state.profile?.role||'')}）</div>
     </div></div>`,
-    `<button class="btn btn-ghost" data-close>取消</button><button class="btn ${init?'btn-primary':'btn-danger'}" id="dataActionOk">${init?'确认初始化':'确认清零'}</button>`);
+    `<button class="btn btn-ghost" data-close>取消</button><button class="btn ${cfg.cls}" id="dataActionOk">${cfg.ok}</button>`);
   const btn = $('#dataActionOk');
   btn.onclick = async () => {
     const pwd = $('#dataAdminPwd').value;
     if (!pwd) { toast('请输入管理员登录密码', 'err'); return; }
+    let file = null;
+    if (mode === 'import') {
+      const inp = $('#dataImportFile');
+      file = inp && inp.files && inp.files[0];
+      if (!file) { toast('请选择要导入的数据库备份文件', 'err'); return; }
+      if (file.size > 50 * 1024 * 1024) { toast('备份文件不能超过 50 MB', 'err'); return; }
+    }
     btn.disabled = true; btn.textContent = '处理中…';
     try {
-      const r = await api('/data/' + (init ? 'initialize' : 'clear'), { method:'POST', body:{ password: pwd } });
+      if (mode === 'backup') {
+        const r = await api('/data/backup', { method:'POST', body:{ password: pwd } });
+        closeModal(); toast(r.message || '备份完成', 'ok'); return;
+      }
+      if (mode === 'export') {
+        const token = localStorage.getItem(TOKEN_KEY);
+        const res = await fetch(API_BASE + '/data/export', {
+          method:'POST', headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+          body:JSON.stringify({ password: pwd })
+        });
+        if (!res.ok) { const d = await res.json().catch(()=>({})); throw new Error(d.error || '导出失败'); }
+        const blob = await res.blob();
+        const d = new Date(), pad = n => String(n).padStart(2,'0');
+        const filename = `itsd-db-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.db`;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob); a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(()=>URL.revokeObjectURL(a.href), 3000);
+        closeModal(); toast('数据库快照已下载', 'ok'); return;
+      }
+      if (mode === 'import') {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = ''; const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        const r = await api('/data/import', { method:'POST', body:{ password: pwd, filename: file.name, base64: btoa(binary) } });
+        closeModal(); toast(r.message || '数据导入完成', 'ok');
+        await refreshData(); renderPage(); return;
+      }
+      const r = await api('/data/' + (mode === 'initialize' ? 'initialize' : 'clear'), { method:'POST', body:{ password: pwd } });
       closeModal();
       toast(r.message || '操作完成', 'ok');
-      if (init || r.forceRelogin) { await doLogout(); $('#loginError').textContent = ''; return; }
+      if (mode === 'initialize' || r.forceRelogin) { await doLogout(); $('#loginError').textContent = ''; return; }
       await refreshData();
       renderPage();
     } catch (e) {
-      btn.disabled = false; btn.textContent = init ? '确认初始化' : '确认清零';
+      btn.disabled = false; btn.textContent = cfg.ok;
       toast(errText(e), 'err');
     }
   };
@@ -1270,11 +1405,16 @@ function bindPage() {
   document.querySelectorAll('[data-action="user-import"]').forEach(el=> el.onclick = ()=>$('#userExcelFile')?.click());
   const fileInput = $('#userExcelFile'); if (fileInput) fileInput.onchange = importUsers;
   document.querySelectorAll('[data-action="save-permission"]').forEach(el=> el.onclick = ()=>savePermissions(el.dataset.role));
+  document.querySelectorAll('[data-action="data-backup"]').forEach(el=> el.onclick = ()=>dataActionModal('backup'));
+  document.querySelectorAll('[data-action="data-export"]').forEach(el=> el.onclick = ()=>dataActionModal('export'));
+  document.querySelectorAll('[data-action="data-import"]').forEach(el=> el.onclick = ()=>dataActionModal('import'));
   document.querySelectorAll('[data-action="data-init"]').forEach(el=> el.onclick = ()=>dataActionModal('initialize'));
   document.querySelectorAll('[data-action="data-clear"]').forEach(el=> el.onclick = ()=>dataActionModal('clear'));
   document.querySelectorAll('[data-action="kpi-scope"]').forEach(el=> el.onclick = ()=>{ state.kpiScope = el.dataset.scope; state.kpiAgent = ''; renderPage(); });
   const kpiAgentSel = $('#kpiAgentSel'); if (kpiAgentSel) kpiAgentSel.onchange = ()=>{ state.kpiScope = kpiAgentSel.value ? 'agent' : 'personal'; state.kpiAgent = kpiAgentSel.value; renderPage(); };
   document.querySelectorAll('[data-action="kpi-export"]').forEach(el=> el.onclick = exportAgentsKPI);
+  const feedbackAgentSel = $('#feedbackAgentSel'); if (feedbackAgentSel) feedbackAgentSel.onchange = ()=>{ state.feedbackAgent = feedbackAgentSel.value; };
+  document.querySelectorAll('[data-action="feedback-export"]').forEach(el=> el.onclick = exportFeedbackQuality);
   document.querySelectorAll('[data-action="change-password"]').forEach(el=> el.onclick = changePassword);
   document.querySelectorAll('[data-action="kb-view"]').forEach(el=> el.onclick = ()=>viewKB(+el.dataset.id));
   document.querySelectorAll('[data-action="set-role"]').forEach(el=> el.onclick = ()=>setRole(el.dataset.role));

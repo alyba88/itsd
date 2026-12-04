@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const pathm = require('node:path');
 const XLSX = require('xlsx');
-const { db, init, hashPassword, verifyPassword, VIEWS, ALL_VIEWS, DEFAULT_PERMISSIONS, ROLES } = require('./db');
+const { db, init, hashPassword, verifyPassword, VIEWS, ALL_VIEWS, DEFAULT_PERMISSIONS, ROLES,
+        UPLOAD_DIR, resetToSeed, clearBusinessData, createBackup, listBackups, importDatabase } = require('./db');
 
 const PORT = Number(process.env.ITSD_PORT || 8787);
 const HOST = process.env.ITSD_HOST || '127.0.0.1';
@@ -35,6 +36,18 @@ function sendXlsx(res, wb, filename) {
   });
   res.end(buf);
 }
+function sendDbFile(res, file, filename) {
+  const buf = fs.readFileSync(file);
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    'X-File-Name': encodeURIComponent(filename),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Content-Disposition, X-File-Name',
+    'Content-Length': buf.length
+  });
+  res.end(buf);
+}
 function readBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = '';
@@ -43,7 +56,6 @@ function readBody(req, maxBytes = 1024 * 1024) {
     req.on('error', reject);
   });
 }
-const UPLOAD_DIR = pathm.join(__dirname, 'data', 'uploads');
 const IMAGE_MIME = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', gif:'image/gif', webp:'image/webp' };
 function parseImages(v) {
   if (Array.isArray(v)) return v.filter(x => typeof x === 'string' && x);
@@ -121,6 +133,7 @@ function permissionMatrix() {
 function viewForPath(path) {
   if (path.startsWith('/api/users')) return 'users';
   if (path.startsWith('/api/permissions')) return 'permissions';
+  if (path.startsWith('/api/data')) return 'data';
   if (path === '/api/kpi/global') return 'kpi-global';
   if (path === '/api/kpi') return 'kpi';
   if (path === '/api/operation-logs') return 'oplog';
@@ -422,6 +435,70 @@ async function route(req, res, url) {
     const after = [...views].sort();
     logOp(user, '权限管理', '保存权限', { targetType:'角色', targetLabel:role, detail:`菜单权限由 ${before.length} 项调整为 ${after.length} 项` });
     return send(res, 200, { permissions: permissionMatrix(), allowedViews: allowedViews(role) });
+  }
+
+  /* ---------- 数据管理：备份 / 导出 / 导入（须管理员角色 + 本人登录密码） ---------- */
+  if (method === 'GET' && path === '/api/data/backups') {
+    if (user.role !== '服务经理') return send(res, 403, { error: '仅服务经理（管理员）可查看数据库备份' });
+    return send(res, 200, { backups: listBackups() });
+  }
+  if (method === 'POST' && (path === '/api/data/backup' || path === '/api/data/export' || path === '/api/data/import')) {
+    if (user.role !== '服务经理') return send(res, 403, { error: '仅服务经理（管理员）可执行数据库备份与恢复' });
+    const importing = path === '/api/data/import';
+    const b = await readBody(req, importing ? 150 * 1024 * 1024 : 1024 * 1024);
+    const cur = one('SELECT * FROM users WHERE id = ?', user.id);
+    if (!cur || !verifyPassword(String(b.password || ''), cur.password_hash))
+      return send(res, 403, { error: '管理员密码不正确，操作已取消' });
+    try {
+      if (path === '/api/data/backup') {
+        const r = createBackup();
+        logOp(user, '数据管理', '备份数据库', { targetType:'数据库', targetLabel:r.filename, detail:`生成备份 ${r.filename}（${r.size} 字节），保存于数据库同目录的 backups` });
+        return send(res, 200, { ok:true, ...r, message:`备份完成：${r.filename}` });
+      }
+      if (path === '/api/data/export') {
+        const r = createBackup();
+        logOp(user, '数据管理', '导出数据库', { targetType:'数据库', targetLabel:r.filename, detail:`导出一致性快照 ${r.filename}（${r.size} 字节）` });
+        return sendDbFile(res, r.file, r.filename);
+      }
+      if (typeof b.base64 !== 'string' || !b.base64) return send(res, 400, { error: '缺少数据库文件内容' });
+      const buf = Buffer.from(b.base64, 'base64');
+      const r = importDatabase(buf);
+      logOp(user, '数据管理', '数据导入', {
+        targetType:'数据库', targetLabel: b.filename || '数据库备份',
+        detail:`导入前已自动备份 ${r.safetyBackup.filename}；导入后工单 ${r.counts.tickets}、用户 ${r.counts.users}、操作日志 ${r.counts.operation_logs}；上传图片不在数据库内，未回滚`
+      });
+      return send(res, 200, { ok:true, ...r, message:`数据导入完成，导入前数据已自动备份：${r.safetyBackup.filename}` });
+    } catch (e) {
+      return send(res, 500, { error: '数据操作失败：' + (e && e.message || '未知错误') });
+    }
+  }
+
+  /* ---------- 数据管理：初始化 / 清零（须管理员角色 + 本人登录密码） ---------- */
+  if (method === 'POST' && (path === '/api/data/initialize' || path === '/api/data/clear')) {
+    const initializing = path === '/api/data/initialize';
+    if (user.role !== '服务经理') return send(res, 403, { error:'仅服务经理（管理员）可执行数据管理操作' });
+    const b = await readBody(req);
+    const cur = one('SELECT * FROM users WHERE id = ?', user.id);
+    if (!cur || !verifyPassword(String(b.password || ''), cur.password_hash))
+      return send(res, 403, { error:'管理员密码不正确，操作已取消' });
+    try {
+      if (initializing) {
+        resetToSeed();
+        logOp(user, '数据管理', '数据初始化', {
+          targetType:'系统数据', targetLabel:'全部数据',
+          detail:'恢复出厂演示数据：用户、权限、工单、问题、变更、知识库、日志与上传图片已重置'
+        });
+        return send(res, 200, { ok:true, mode:'initialize', forceRelogin:true, message:'已恢复初始演示数据，请用 admin / Admin@123 重新登录' });
+      }
+      const r = clearBusinessData();
+      logOp(user, '数据管理', '数据清零', {
+        targetType:'系统数据', targetLabel:'业务数据',
+        detail:`已清空工单 ${r.counts.tickets}、工单日志 ${r.counts.ticket_logs}、知识库 ${r.counts.kb_articles}、问题 ${r.counts.problems}、变更 ${r.counts.changes}、操作日志 ${r.counts.operation_logs}，清除图片 ${r.images} 张；用户与权限保留`
+      });
+      return send(res, 200, { ok:true, mode:'clear', ...r, message:'业务数据已清零，用户与权限已保留' });
+    } catch (e) {
+      return send(res, 500, { error:'数据操作失败：' + (e && e.message || '未知错误') });
+    }
   }
 
   if (method === 'GET' && path === '/api/bootstrap') {
