@@ -1,0 +1,10 @@
+node_modules/
+*.log
+.DS_Store
+.env
+itsd-cs/server/data/
+itsd-cs/server/*.db
+itsd-cs/server/*.db-shm
+itsd-cs/server/*.db-wal
+*.key
+security/*.pfx

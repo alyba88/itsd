@@ -1,0 +1,19 @@
+{
+  "name": "itsd-cs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "IT服务台 C/S 版：Electron 桌面客户端 + 本地 REST 服务 + SQLite",
+  "main": "client/main.js",
+  "scripts": {
+    "server": "node server/server.js",
+    "client": "electron .",
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "jsdom": "^31.0.1"
+  },
+  "dependencies": {
+    "xlsx": "^0.18.5"
+  }
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=IT Service Desk Backend
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/itsd
+Environment=ITSD_HOST=0.0.0.0
+Environment=ITSD_PORT=8787
+ExecStart=/usr/bin/node /opt/itsd/server/server.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
