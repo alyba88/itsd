@@ -136,13 +136,12 @@ function openModal(title, body, foot='', wide=false) {
   $('#modalRoot').innerHTML = `<div class="modal-mask"><div class="modal ${wide?'wide':''}">
     <div class="modal-head"><h3>${esc(title)}</h3><button class="modal-close" data-close>×</button></div>
     <div class="modal-body">${body}</div>${foot?`<div class="modal-foot">${foot}</div>`:''}</div></div>`;
-  $('#modalRoot [data-close]').onclick = closeModal;
+  document.querySelectorAll('#modalRoot [data-close]').forEach(el => { el.onclick = closeModal; });
   $('.modal-mask').onclick = (e) => { if (e.target.classList.contains('modal-mask')) closeModal(); };
 }
 function closeModal() { $('#modalRoot').innerHTML = ''; }
 function confirmDialog(text, onOk) {
   openModal('请确认', `<p>${esc(text)}</p>`, `<button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="confirmOk">确定</button>`);
-  $('#modalRoot [data-close]').onclick = closeModal;
   $('#confirmOk').onclick = () => { closeModal(); onOk(); };
 }
 function errText(e) {
@@ -211,7 +210,6 @@ function feedbackModal(t, mode) {
       </div>
       ${rating ? '<div class="full"><div class="form-label">补充意见（可选）</div><textarea class="input" id="fbNote" placeholder="对处理过程的建议"></textarea></div>' : ''}
     </div>`, `<button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="fbSubmit">${rating ? '提交满意度' : '提交投诉'}</button>`);
-  $('#modalRoot [data-close]').onclick = closeModal;
   let star = 0;
   document.querySelectorAll('#fbStars .star').forEach(el => {
     el.onclick = () => { star = +el.dataset.star; document.querySelectorAll('#fbStars .star').forEach(x => x.classList.toggle('on', +x.dataset.star <= star)); };
@@ -784,7 +782,6 @@ function newTicketForm(presetType='') {
     </div>
     <div class="full"><label class="form-label">首次接触即解决</label><label class="small"><input type="checkbox" id="ntFcr"> 现场一次性解决（用于 FCR 统计）</label></div>
   </div>`, `<button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="ntSubmit">提交工单</button>`);
-  $('#modalRoot [data-close]').onclick = closeModal;
   $('#ntSubmit').onclick = submitTicket;
   const pick = $('#ntImages');
   pick.onchange = (e) => {
@@ -876,7 +873,6 @@ function detailModal(t) {
       <div class="timeline">${logs.map(l=>`<div class="timeline-item"><div class="timeline-time">${fmt(l.created_at)} · ${esc(l.operator||'系统')}</div>
         <div class="timeline-action">${esc(l.action)}</div><div class="timeline-note">${esc(l.note||'')}</div></div>`).join('')||'<div class="small muted">暂无流转记录</div>'}</div></div>
     ${rateOps}`, `<div style="margin-right:auto;display:flex;gap:8px">${ops}</div><button class="btn btn-ghost" data-close>关闭</button>`, true);
-  $('#modalRoot [data-close]').onclick = closeModal;
   let star = 0;
   document.querySelectorAll('#starBox .star').forEach(el=>{
     el.onclick = () => { star = +el.dataset.star; document.querySelectorAll('#starBox .star').forEach(x=>x.classList.toggle('on', +x.dataset.star<=star)); };
@@ -906,7 +902,6 @@ function simpleForm(title, fields, onSubmit) {
     ${f.type==='textarea'?`<textarea class="input" id="sf_${f.key}">${esc(f.value||'')}</textarea>`:f.type==='select'?`<select class="input" id="sf_${f.key}">${f.options.map(o=>`<option${o===f.value?' selected':''}>${esc(o)}</option>`).join('')}</select>`:`<input class="input" id="sf_${f.key}" value="${esc(f.value||'')}">`}
   </div>`).join('')}</div>`;
   openModal(title, body, `<button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="sfSubmit">保存</button>`);
-  $('#modalRoot [data-close]').onclick = closeModal;
   $('#sfSubmit').onclick = async () => {
     const vals = {};
     for (const f of fields) { vals[f.key] = $('#sf_'+f.key).value.trim(); if (f.req && !vals[f.key]) { toast('请填写'+f.label, 'err'); return; } }
@@ -958,7 +953,6 @@ function viewKB(id) {
   openModal(a.title, `<div class="small muted">分类：${esc(a.category)} ｜ 标签：${esc(a.tags||'—')} ｜ 浏览 ${a.views||0}</div>
     <div style="margin-top:16px;white-space:pre-wrap">${esc(a.content)}</div>`,
     `<button class="btn btn-ghost" data-close>关闭</button>`);
-  $('#modalRoot [data-close]').onclick = closeModal;
   guard(()=>api('/kb/'+id, { method:'PATCH', body:{ views:(a.views||0)+1 } }));
 }
 async function setRole(role) {
