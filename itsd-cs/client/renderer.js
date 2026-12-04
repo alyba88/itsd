@@ -94,10 +94,10 @@ const VIEW_TITLES = {
   dashboard:'服务概览', catalog:'服务目录', tickets:'工单中心', sla:'SLA 监控',
   problems:'问题管理', changes:'变更管理', kb:'知识库',
   feedback:'满意度与投诉', kpi:'KPI 看板', oplog:'操作日志',
-  users:'用户管理', permissions:'权限管理', settings:'个人设置'
+  users:'用户管理', permissions:'权限管理', data:'数据管理', settings:'个人设置'
 };
 
-const state = { session:null, profile:null, tickets:[], logs:[], kb:[], problems:[], changes:[], operationLogs:[], users:[], permissions:null, assignees:[], serviceDeskNames:[], allowedViews:[], view:'dashboard', kpiScope:'personal' };
+const state = { session:null, profile:null, tickets:[], logs:[], kb:[], problems:[], changes:[], operationLogs:[], users:[], permissions:null, assignees:[], serviceDeskNames:[], allowedViews:[], view:'dashboard', kpiScope:'personal', kpiAgent:'' };
 let pendingTicketImages = [];
 
 /* ---------------- 工具 ---------------- */
@@ -355,6 +355,19 @@ function personalTickets() {
   if (!name) return [];
   return state.tickets.filter(t => t.assignee === name);
 }
+/* 指定服务专员作为处理人的工单（管理员按专员查看个人 KPI 用） */
+function agentTickets(name) {
+  if (!name) return [];
+  return state.tickets.filter(t => t.assignee === name);
+}
+/* 服务台专员姓名清单：优先用户档案，缺省时从工单处理人兜底 */
+function kpiAgentNames() {
+  const fromUsers = (state.serviceDeskNames && state.serviceDeskNames.length)
+    ? state.serviceDeskNames.slice()
+    : [];
+  const fromTickets = [...new Set(state.tickets.map(t=>t.assignee).filter(Boolean))];
+  return [...new Set([...fromUsers, ...fromTickets])];
+}
 function canViewGlobalKPI() { return !!state.profile && state.allowedViews.includes('kpi-global'); }
 function kpiHit(def, val) {
   if (val == null || def.target == null) return null;
@@ -379,7 +392,7 @@ function renderPage() {
     dashboard:renderDashboard, catalog:renderCatalog, tickets:renderTickets, sla:renderSLA,
     problems:renderProblems, changes:renderChanges, kb:renderKB,
     feedback:renderFeedback, kpi:renderKPI, oplog:renderOperationLogs,
-    users:renderUsers, permissions:renderPermissions, settings:renderSettings
+    users:renderUsers, permissions:renderPermissions, data:renderData, settings:renderSettings
   };
   c.innerHTML = (map[state.view] || renderDashboard)();
   bindPage();
@@ -621,26 +634,33 @@ function renderFeedback() {
 /* ---------------- 页面：KPI 看板 ---------------- */
 function renderKPI() {
   const canGlobal = canViewGlobalKPI();
-  if (!canGlobal) state.kpiScope = 'personal';
-  const scope = state.kpiScope === 'global' && canGlobal ? 'global' : 'personal';
-  const mine = scope === 'personal';
-  const pool = mine ? personalTickets() : state.tickets;
+  if (!canGlobal && state.kpiScope !== 'personal') { state.kpiScope = 'personal'; state.kpiAgent = ''; }
+  const scope = (state.kpiScope === 'global' || state.kpiScope === 'agent') && canGlobal ? state.kpiScope : 'personal';
+  const global = scope === 'global';
+  const agentMode = scope === 'agent';
+  const mine = !global; // 个人视角与专员视角均使用个人口径
+  const names = kpiAgentNames();
+  if (agentMode && !names.includes(state.kpiAgent)) state.kpiAgent = names[0] || '';
+  const pool = global ? state.tickets : (agentMode ? agentTickets(state.kpiAgent) : personalTickets());
   const k = computeKPI(pool, mine);
-  const person = (state.profile && state.profile.display_name) || '—';
-  const scopeNote = mine
-    ? `<div class="notice">当前为 <strong>${esc(person)}</strong> 的个人 KPI，按本人作为处理人的 ${pool.length} 张工单计算${canGlobal ? '；点击「全局 KPI」可查看全团队指标。' : '；全局 KPI 看板由权限管理控制开放。'}</div>`
-    : `<div class="notice">当前为全局 KPI，按全部 ${pool.length} 张工单计算；点击「个人 KPI」可切换查看本人负责工单的指标。</div>`;
+  const person = agentMode ? state.kpiAgent : ((state.profile && state.profile.display_name) || '—');
+  const viewLabel = global ? '全局视角' : (agentMode ? '专员视角' : '个人视角');
+  const scopeNote = global
+    ? `<div class="notice">当前为全局 KPI，按全部 ${pool.length} 张工单计算；点击「个人 KPI」可查看本人负责工单的指标。</div>`
+    : `<div class="notice">当前为 <strong>${esc(person)}</strong> 的个人 KPI，按${agentMode?'该专员':'本人'}作为处理人的 ${pool.length} 张工单计算${canGlobal ? '；可在右上角选择服务专员查看其个人 KPI，或切换「全局 KPI」查看全团队指标。' : '；全局 KPI 看板由权限管理控制开放。'}</div>`;
   const rateNote = mine
     ? '3. 个人评价参与率 = 本人已结束工单中已评价的比例（已结束 = 已解决 + 已关闭），与「满意度与投诉」专员表口径一致；全局 KPI 沿用已关闭口径。'
     : '3. 用户满意度须结合评价参与率解读，参与率低于 60% 时样本代表性不足。';
-  return `<div class="page-head"><div><h2>KPI 看板 <small>${mine ? '个人视角' : '全局视角'}</small></h2><p>效率 · 效果 · 体验 —— 三维九项指标体系，月度统计、季度对比</p></div>
+  return `<div class="page-head"><div><h2>KPI 看板 <small>${viewLabel}</small></h2><p>效率 · 效果 · 体验 —— 三维九项指标体系，月度统计、季度对比</p></div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <button class="btn ${mine?'btn-primary':'btn-outline'} btn-sm" data-action="kpi-scope" data-scope="personal">个人 KPI</button>
-      ${canGlobal?`<button class="btn ${!mine?'btn-primary':'btn-outline'} btn-sm" data-action="kpi-scope" data-scope="global">全局 KPI</button>`:''}
+      <button class="btn ${!global&&!agentMode?'btn-primary':'btn-outline'} btn-sm" data-action="kpi-scope" data-scope="personal">个人 KPI</button>
+      ${canGlobal?`<button class="btn ${global?'btn-primary':'btn-outline'} btn-sm" data-action="kpi-scope" data-scope="global">全局 KPI</button>`:''}
+      ${canGlobal?`<select class="input" id="kpiAgentSel" data-action="kpi-agent" style="width:auto;min-width:168px"><option value="" ${!agentMode?'selected':''}>按服务专员查看</option>${names.map(nm=>`<option value="${esc(nm)}" ${agentMode&&nm===state.kpiAgent?'selected':''}>${esc(nm)}</option>`).join('')}</select>`:''}
+      ${canGlobal?`<button class="btn btn-outline btn-sm" data-action="kpi-export" title="导出所有服务专员的九项 KPI 指标">↓ 导出专员KPI</button>`:''}
       <button class="btn btn-outline" data-action="refresh">↻ 刷新数据</button>
     </div></div>
   ${scopeNote}
-  ${k.total===0?`<div class="notice warn">当前${mine?'名下':'系统内'}无工单数据，指标暂无法计算。</div>`:''}
+  ${k.total===0?`<div class="notice warn">当前${global?'系统内':(agentMode?'该专员名下':'名下')}无工单数据，指标暂无法计算。</div>`:''}
   <div class="grid grid-3">${['效率','效果','体验'].map(dim=>{
     const defs = KPI_DEFS.filter(x=>x.dim===dim);
     return `<div class="card"><div class="card-title">${dim}维度 <small>${defs.length} 项指标</small></div>
@@ -652,12 +672,55 @@ function renderKPI() {
       </div>`;}).join('')}</div>
   <div class="card"><div class="card-title">统计口径与红线提示</div>
     <div class="small muted" style="line-height:1.9">
-    1. SLA 达成率为红线指标，目标 ≥ 95%，低于目标须启动专项分析；分母为${mine?'本人负责的全部工单':'本月全部工单'}（含未解决工单）。<br>
+    1. SLA 达成率为红线指标，目标 ≥ 95%，低于目标须启动专项分析；分母为${global?'本月全部工单':(agentMode?'该专员负责的全部工单':'本人负责的全部工单')}（含未解决工单）。<br>
     2. MTTR 无预设目标值，按"持续下降"原则做趋势观察；P3/P4 工作日时限按 8 小时/日折算。<br>
     ${rateNote}<br>
     4. 重开率过高通常意味着"假关闭"，须核查解决质量；首次解决率与一线解决率结合观察一线能力与知识库质量。<br>
-    5. 目标值严格沿用《IT桌面支持KPI方案》；考核权重、基线值与奖惩规则由管理层另行确定，本系统不预设。${canGlobal?'<br>6. 「全局 KPI」为操作权限，由服务经理在权限管理中按角色开放；未开放时该角色仅能查看个人 KPI。':''}
+    5. 目标值严格沿用《IT桌面支持KPI方案》；考核权重、基线值与奖惩规则由管理层另行确定，本系统不预设。${canGlobal?'<br>6. 「全局 KPI」为操作权限，由服务经理在权限管理中按角色开放；未开放时该角色仅能查看个人 KPI。<br>7. 「按服务专员查看」与「导出专员 KPI」仅供管理员使用，按当前处理人归属统计各专员个人 KPI（个人口径），导出内容不含其他敏感数据。':''}
     </div></div>`;
+}
+
+/* 导出所有服务专员的个人 KPI 为 Excel（仅管理员使用） */
+async function exportAgentsKPI() {
+  try {
+    const names = kpiAgentNames();
+    if (!names.length) { toast('暂无可导出的服务专员','err'); return; }
+    const XLSX = await loadXlsx();
+    const headers = ['服务专员','负责工单数','已关闭工单数','SLA达成率','首次响应及时率','平均解决时长(小时)','首次解决率','一线解决率','重开率','用户满意度','工单评价参与率','投诉率'];
+    const rows = names.map(name => {
+      const k = computeKPI(agentTickets(name), true);
+      return {
+        '服务专员': name,
+        '负责工单数': k.total,
+        '已关闭工单数': k.closed,
+        'SLA达成率': fmtPct(k.sla),
+        '首次响应及时率': fmtPct(k.response),
+        '平均解决时长(小时)': k.mttr == null ? '—' : k.mttr.toFixed(2),
+        '首次解决率': fmtPct(k.fcr),
+        '一线解决率': fmtPct(k.front),
+        '重开率': fmtPct(k.reopen),
+        '用户满意度': k.csat == null ? '—' : k.csat.toFixed(2),
+        '工单评价参与率': fmtPct(k.rate),
+        '投诉率': fmtPct(k.complaint)
+      };
+    });
+    const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+    ws['!cols'] = headers.map(h => ({ wch: Math.max(12, h.length * 2 + 2) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, '专员KPI');
+    const note = XLSX.utils.aoa_to_sheet([
+      ['服务专员 KPI 导出说明'],
+      ['统计口径', '按服务专员作为当前处理人的工单统计，采用个人 KPI 口径'],
+      ['评价参与率', '已结束工单（已解决+已关闭）中已评价的比例，与满意度专员表口径一致；全局 KPI 沿用已关闭口径'],
+      ['达标目标', 'SLA≥95%、首次响应≥95%、首次解决≥80%、一线解决≥70%、重开率≤5%、满意度≥4.2、评价参与率≥60%、投诉率≤2%；MTTR 持续下降'],
+      ['导出时间', new Date().toLocaleString('zh-CN')]
+    ]);
+    note['!cols'] = [{ wch: 16 }, { wch: 90 }];
+    XLSX.utils.book_append_sheet(wb, note, '统计口径');
+    const d = new Date(), stamp = d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0');
+    XLSX.writeFile(wb, `服务专员KPI_${stamp}.xlsx`);
+    toast(`已导出 ${names.length} 名服务专员的 KPI 数据`,'ok');
+  } catch (e) { toast(errText(e), 'err'); }
 }
 
 /* ---------------- 页面：操作日志 ---------------- */
@@ -735,6 +798,72 @@ function renderPermissions() {
   </div><div class="perm-grid">
     ${p.views.map(v=>`<label class="perm-item"><input type="checkbox" data-perm-role="${esc(role)}" value="${esc(v.key)}"${(p.matrix[role]||{})[v.key]?' checked':''}> <span>${esc(v.label)}</span><small>${esc(v.group)}</small></label>`).join('')}
   </div></div>`).join('') || `<div class="card empty">暂无权限配置</div>`}`;
+}
+
+/* ---------------- 页面：数据管理（初始化 / 清零） ---------------- */
+function renderData() {
+  const n = (v) => Array.isArray(v) ? v.length : 0;
+  return `<div class="page-head"><div><h2>数据管理</h2><p>管理员维护工具：恢复初始演示数据或清空业务数据，执行需验证登录密码</p></div></div>
+  <div class="notice danger">危险操作：以下操作不可撤销，执行前请务必备份数据库文件（server/data/itsd.db）。仅服务经理可执行，且需输入本人登录密码二次验证。</div>
+  <div class="grid grid-2">
+    <div class="card"><div class="card-title">数据初始化 <small>恢复出厂状态</small></div>
+      <div class="small" style="line-height:1.9;color:#374151">
+        清空当前全部数据并重建系统初始演示数据：<br>
+        · 用户：恢复 admin / agent / engineer / staff 四个默认账号及初始密码<br>
+        · 权限：恢复各角色默认菜单权限<br>
+        · 业务：恢复 6 条示例工单、4 篇知识库、2 条问题、1 条变更及配套日志<br>
+        · 图片：清除全部已上传工单图片
+      </div>
+      <div class="notice warn" style="margin-top:12px">自定义账号、工单、评价与日志将全部丢失；执行后需用默认账号重新登录。</div>
+      <div class="filters" style="margin-top:12px"><button class="btn btn-outline" data-action="data-init">执行数据初始化…</button></div>
+    </div>
+    <div class="card"><div class="card-title">数据清零 <small>保留账号与权限</small></div>
+      <div class="small" style="line-height:1.9;color:#374151">
+        清空全部业务数据，保留用户账号与角色权限配置：<br>
+        · 清空工单、工单处理日志、满意度与投诉记录<br>
+        · 清空知识库、问题管理、变更管理<br>
+        · 清空操作日志（仅保留本次清零记录）<br>
+        · 清除全部已上传工单图片
+      </div>
+      <div class="notice warn" style="margin-top:12px">清零后 KPI、满意度与看板数据将显示为空；当前账号可继续登录使用。</div>
+      <div class="filters" style="margin-top:12px"><button class="btn btn-danger" data-action="data-clear">执行数据清零…</button></div>
+    </div>
+  </div>
+  <div class="card"><div class="card-title">当前数据概览</div>
+    <div class="small muted" style="line-height:1.9">工单 ${n(state.tickets)} 条 ｜ 知识库 ${n(state.kb)} 篇 ｜ 问题 ${n(state.problems)} 条 ｜ 变更 ${n(state.changes)} 条 ｜ 用户 ${n(state.users)} 个 ｜ 操作日志（最近）${n(state.operationLogs)} 条</div>
+  </div>`;
+}
+function dataActionModal(mode) {
+  const init = mode === 'initialize';
+  const title = init ? '数据初始化 · 管理员验证' : '数据清零 · 管理员验证';
+  const desc = init
+    ? '将清空全部数据并恢复出厂演示数据（默认账号、示例工单与权限），所有自定义账号和业务数据将丢失。'
+    : '将清空工单、知识库、问题、变更、操作日志及上传图片，保留用户账号与权限配置。';
+  openModal(title, `
+    <div class="notice danger">${esc(desc)}<br>此操作不可撤销，请确保已备份数据库。</div>
+    <div class="form-grid"><div class="full">
+      <label class="form-label">管理员登录密码 <span class="req">*</span></label>
+      <input class="input" type="password" id="dataAdminPwd" autocomplete="current-password" placeholder="请输入当前账号的登录密码">
+      <div class="small muted" style="margin-top:6px">当前操作人：${esc(state.profile?.display_name||'')}（${esc(state.profile?.username||'')} · ${esc(state.profile?.role||'')}）</div>
+    </div></div>`,
+    `<button class="btn btn-ghost" data-close>取消</button><button class="btn ${init?'btn-primary':'btn-danger'}" id="dataActionOk">${init?'确认初始化':'确认清零'}</button>`);
+  const btn = $('#dataActionOk');
+  btn.onclick = async () => {
+    const pwd = $('#dataAdminPwd').value;
+    if (!pwd) { toast('请输入管理员登录密码', 'err'); return; }
+    btn.disabled = true; btn.textContent = '处理中…';
+    try {
+      const r = await api('/data/' + (init ? 'initialize' : 'clear'), { method:'POST', body:{ password: pwd } });
+      closeModal();
+      toast(r.message || '操作完成', 'ok');
+      if (init || r.forceRelogin) { await doLogout(); $('#loginError').textContent = ''; return; }
+      await refreshData();
+      renderPage();
+    } catch (e) {
+      btn.disabled = false; btn.textContent = init ? '确认初始化' : '确认清零';
+      toast(errText(e), 'err');
+    }
+  };
 }
 
 /* ---------------- 页面：个人设置 ---------------- */
@@ -1141,7 +1270,11 @@ function bindPage() {
   document.querySelectorAll('[data-action="user-import"]').forEach(el=> el.onclick = ()=>$('#userExcelFile')?.click());
   const fileInput = $('#userExcelFile'); if (fileInput) fileInput.onchange = importUsers;
   document.querySelectorAll('[data-action="save-permission"]').forEach(el=> el.onclick = ()=>savePermissions(el.dataset.role));
-  document.querySelectorAll('[data-action="kpi-scope"]').forEach(el=> el.onclick = ()=>{ state.kpiScope = el.dataset.scope; renderPage(); });
+  document.querySelectorAll('[data-action="data-init"]').forEach(el=> el.onclick = ()=>dataActionModal('initialize'));
+  document.querySelectorAll('[data-action="data-clear"]').forEach(el=> el.onclick = ()=>dataActionModal('clear'));
+  document.querySelectorAll('[data-action="kpi-scope"]').forEach(el=> el.onclick = ()=>{ state.kpiScope = el.dataset.scope; state.kpiAgent = ''; renderPage(); });
+  const kpiAgentSel = $('#kpiAgentSel'); if (kpiAgentSel) kpiAgentSel.onchange = ()=>{ state.kpiScope = kpiAgentSel.value ? 'agent' : 'personal'; state.kpiAgent = kpiAgentSel.value; renderPage(); };
+  document.querySelectorAll('[data-action="kpi-export"]').forEach(el=> el.onclick = exportAgentsKPI);
   document.querySelectorAll('[data-action="change-password"]').forEach(el=> el.onclick = changePassword);
   document.querySelectorAll('[data-action="kb-view"]').forEach(el=> el.onclick = ()=>viewKB(+el.dataset.id));
   document.querySelectorAll('[data-action="set-role"]').forEach(el=> el.onclick = ()=>setRole(el.dataset.role));
